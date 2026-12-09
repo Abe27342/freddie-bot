@@ -6,7 +6,7 @@ databases and restricted logins for Freddie production and preproduction.
 Compute, connections, storage, maintenance, and the failure domain remain shared.
 
 The application does not create or alter tables at startup. Provision the schema
-before deploying this version. All application tables live in `freddie_bot`,
+before starting the bot. All application tables live in `freddie_bot`,
 not `public`.
 
 ## 1. Provision databases and tables with psql
@@ -96,8 +96,8 @@ PGSSLMODE=verify-full
 ```
 
 Use `freddie_bot_preprod` and `freddie_bot_preprod_app` for local/testing bots.
-`PGDATABASE` must be explicit; the old `MONGODB_PREPRODUCTION` switch no longer
-selects an environment. The repository-root `.env` is supported for local
+Set `PGDATABASE` explicitly to select the environment's database.
+The repository-root `.env` is supported for local
 development; injected environment variables take precedence.
 
 TLS defaults to `verify-full` with certificate verification enabled. If Node's
@@ -129,7 +129,7 @@ No `pg_cron` or external service is required. `db.close()` releases the cleanup
 timer and closes the pool.
 
 Reminders do not have a TTL: due/overdue reminders must survive downtime so the
-bot can send them after startup. They are deleted after processing as before.
+bot can send them after startup. They are deleted after processing.
 
 ## 4. Command registration
 
@@ -151,7 +151,7 @@ PostgreSQL/Discord settings and `CUSTOM_COMMAND_GUILD_IDS` (including guilds who
 custom commands should be cleared). Local `update-commands` still registers
 standard and custom commands in `LOCAL_TEST_SERVER_ID`.
 
-## 5. Tests and rollout
+## 5. Validation
 
 Storage tests execute the real schema and queries using PGlite without an
 external server:
@@ -164,9 +164,7 @@ PGlite does not validate Azure networking, TLS, authentication, server privilege
 or real multi-connection contention. Verify production-like connectivity and
 command/reminder behavior against preproduction before enabling production.
 
-This change switches runtime storage to PostgreSQL; there is no MongoDB fallback
-or automatic import. Keep the new bot disabled until provisioning and any
-required data transfer are complete, and stop all old writers before cutover.
-Do not run both storage-backed bots concurrently. After PostgreSQL accepts new
-writes or sends reminders, the old database is stale: reverting the image alone
-could lose new state or resend notifications.
+After provisioning, connect using each runtime login to verify its credentials,
+TLS settings, and access to the matching database's `freddie_bot` tables.
+Start the bot against preproduction and confirm that it can create and process
+reminders, manage boss timers, and read and update guild custom commands.
