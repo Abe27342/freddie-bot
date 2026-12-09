@@ -1,14 +1,12 @@
-import { MongoClient } from 'mongodb';
 import { BossTimer, Reminder, DbId } from '../types';
-import { dirname } from 'path';
-import { fileURLToPath } from 'node:url';
-import * as dotenv from 'dotenv';
-import { createBossTimerStorage } from './bossTimers.js';
+import {
+	createBossTimerStorage,
+	deleteExpiredBossTimers,
+} from './bossTimers.js';
 import { createCustomCommandStorage } from './customCommands.js';
+import { createPostgresPool } from './postgres.js';
+import type { SqlClient } from './postgres';
 import type { CustomCommand } from '../commands/custom.js';
-dotenv.config({
-	path: `${dirname(fileURLToPath(import.meta.url))}/../../../.env`,
-});
 
 export interface BossTimerStorage {
 	addBossTimers(timer: BossTimer[]): Promise<void>;
@@ -50,58 +48,77 @@ export interface FreddieBotDb extends BossTimerStorage, CustomCommandStorage {
 	close(): Promise<void>;
 }
 
+export function createStorage(sql: SqlClient): Omit<FreddieBotDb, 'close'> {
+	async function getRemindersBefore(time: number): Promise<Reminder[]> {
+		const result = await sql.query<Reminder>(
+			`SELECT id, expiration_ms::double precision AS expiration,
+			        channel_id AS "channelId", message
+			 FROM freddie_bot.reminders
+			 WHERE expiration_ms < $1
+			 ORDER BY expiration_ms, id`,
+			[time]
+		);
+		return result.rows;
+	}
+
+	async function clearReminder(id: DbId): Promise<void> {
+		await sql.query('DELETE FROM freddie_bot.reminders WHERE id = $1', [
+			id,
+		]);
+	}
+
+	async function addReminder(reminder: Reminder): Promise<void> {
+		await sql.query(
+			`INSERT INTO freddie_bot.reminders (id, expiration_ms, channel_id, message)
+			 VALUES ($1, $2, $3, $4)`,
+			[
+				reminder.id,
+				reminder.expiration,
+				reminder.channelId,
+				reminder.message,
+			]
+		);
+	}
+
+	return {
+		getRemindersBefore,
+		clearReminder,
+		addReminder,
+		...createBossTimerStorage(sql),
+		...createCustomCommandStorage(sql),
+	};
+}
+
 export async function createDb(): Promise<FreddieBotDb> {
-	const qsp = new URLSearchParams({
-		ssl: 'true',
-		retrywrites: 'false',
-		maxIdleTimeMS: '120000',
-		appName: '@freddie-bot-db@',
-	});
-	const connectionString = `mongodb://${process.env.MONGODB_USERNAME}:${process.env.MONGODB_PASSWORD}@${process.env.MONGODB_HOST}:${process.env.MONGODB_PORT}/?${qsp}`;
-	const client = new MongoClient(connectionString);
-
-	await client.connect();
+	const pool = createPostgresPool();
 	try {
-		console.log('Connected to database.');
-		const db = client.db(
-			process.env.MONGODB_PREPRODUCTION
-				? 'freddie-bot-db-preprod'
-				: 'freddie-bot-db'
+		// Fail startup if provisioning is incomplete, even when a collection is unused.
+		await pool.query(
+			`SELECT id, expiration_ms, channel_id, message FROM freddie_bot.reminders LIMIT 0;
+			 SELECT id, name, channel_id, channel, expiration_ms, reminder_sent, updated_at
+			 FROM freddie_bot.boss_timers LIMIT 0;
+			 SELECT server_id, command_name, response FROM freddie_bot.custom_commands LIMIT 0;`
 		);
-		const reminders = db.collection<Reminder>('reminders');
-		const bossTimerStorage = await createBossTimerStorage(
-			db.collection<BossTimer>('boss-timers')
-		);
-		const customCommandStorage = await createCustomCommandStorage(
-			db.collection<CustomCommand>('custom-commands')
-		);
-
-		async function getRemindersBefore(time: number): Promise<Reminder[]> {
-			const result = await reminders
-				.find({ expiration: { $lt: time } })
-				.toArray();
-			return result;
-		}
-
-		async function clearReminder(id: DbId): Promise<void> {
-			await reminders.deleteMany({ id });
-		}
-
-		async function addReminder(reminder: Reminder): Promise<void> {
-			await reminders.insertOne(reminder);
-		}
-
-		return {
-			getRemindersBefore,
-			clearReminder,
-			addReminder,
-			close: () => client.close(),
-
-			...bossTimerStorage,
-			...customCommandStorage,
-		};
+		await deleteExpiredBossTimers(pool);
 	} catch (error) {
-		await client.close();
+		await pool.end();
 		throw error;
 	}
+	const cleanup = setInterval(() => {
+		deleteExpiredBossTimers(pool).catch((error: unknown) => {
+			console.error(
+				'Failed to clean up expired PostgreSQL boss timers:',
+				error
+			);
+		});
+	}, 60 * 60 * 1000);
+	cleanup.unref();
+	console.log('Connected to PostgreSQL.');
+	return {
+		...createStorage(pool),
+		close: async () => {
+			clearInterval(cleanup);
+			await pool.end();
+		},
+	};
 }

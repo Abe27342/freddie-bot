@@ -11,6 +11,14 @@ It uses [pnpm](https://pnpm.io/).
 3. Install repo dependencies: `pnpm i`
 4. Build: `npm run build`
 
+## Database
+
+Freddie Bot uses PostgreSQL with a pool of at most three connections per process.
+See [database setup](docs/DATABASE.md) for `psql` provisioning scripts, connection
+settings, timer retention, and command registration.
+Database tests use embedded PostgreSQL through PGlite; no database credentials or
+external PostgreSQL server are needed to run them.
+
 ## TODO
 
 TODO:

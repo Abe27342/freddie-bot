@@ -11,8 +11,6 @@ export type AsyncWorkTypes = 'command' | 'boss-timer';
 
 /**
  * Unique id for a database entry.
- * TODO: Rather than determine these client-side, we should be able to re-use cosmosDB-generated IDs
- * which is likely slightly cheaper.
  */
 export type DbId = string & { _brand: 'ReminderId' };
 

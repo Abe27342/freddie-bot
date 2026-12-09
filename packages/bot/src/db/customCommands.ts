@@ -1,56 +1,57 @@
-import type { Collection, Filter } from 'mongodb';
 import type { CustomCommand } from '../commands/custom';
 import type { CustomCommandStorage } from './index';
+import type { SqlClient } from './postgres';
 
-type CustomCommandCollection = Pick<
-	Collection<CustomCommand>,
-	'bulkWrite' | 'createIndexes' | 'find' | 'findOne'
->;
-
-export async function createCustomCommandStorage(
-	commands: CustomCommandCollection
-): Promise<CustomCommandStorage> {
-	await commands.createIndexes([
-		{ key: { serverId: 1, commandName: 1 }, unique: true },
-	]);
-
+export function createCustomCommandStorage(
+	sql: SqlClient
+): CustomCommandStorage {
 	async function getCustomCommands(
 		serverId?: string
 	): Promise<CustomCommand[]> {
-		const filter: Filter<CustomCommand> =
-			serverId === undefined ? {} : { serverId };
-		return commands.find(filter).toArray();
+		const result = await sql.query<CustomCommand>(
+			`SELECT server_id AS "serverId", command_name AS "commandName", response
+			 FROM freddie_bot.custom_commands
+			 ${serverId === undefined ? '' : 'WHERE server_id = $1'}
+			 ORDER BY server_id, command_name`,
+			serverId === undefined ? [] : [serverId]
+		);
+		return result.rows;
 	}
 
 	async function getCustomCommand(
 		serverId: string,
 		commandName: string
 	): Promise<CustomCommand | null> {
-		return commands.findOne({ serverId, commandName });
+		const result = await sql.query<CustomCommand>(
+			`SELECT server_id AS "serverId", command_name AS "commandName", response
+			 FROM freddie_bot.custom_commands
+			 WHERE server_id = $1 AND command_name = $2`,
+			[serverId, commandName]
+		);
+		return result.rows[0] ?? null;
 	}
 
 	async function replaceCustomCommands(
 		serverId: string,
 		replacements: Omit<CustomCommand, 'serverId'>[]
 	): Promise<void> {
-		const commandNames = replacements.map(({ commandName }) => commandName);
-		await commands.bulkWrite([
-			...replacements.map(({ commandName, response }) => ({
-				replaceOne: {
-					filter: { serverId, commandName },
-					replacement: { serverId, commandName, response },
-					upsert: true,
-				},
-			})),
-			{
-				deleteMany: {
-					filter: {
-						serverId,
-						commandName: { $nin: commandNames },
-					},
-				},
-			},
-		]);
+		// One statement makes the upserts and stale-command removal atomic.
+		await sql.query(
+			`WITH desired AS (
+			     SELECT "commandName" AS name, response
+			     FROM jsonb_to_recordset($2::jsonb)
+			          AS command("commandName" text, response text)
+			 ), upserted AS (
+			     INSERT INTO freddie_bot.custom_commands (server_id, command_name, response)
+			     SELECT $1, name, response FROM desired
+			     ON CONFLICT (server_id, command_name)
+			     DO UPDATE SET response = EXCLUDED.response
+			 )
+			 DELETE FROM freddie_bot.custom_commands
+			 WHERE server_id = $1
+			   AND command_name NOT IN (SELECT name FROM desired)`,
+			[serverId, JSON.stringify(replacements)]
+		);
 	}
 
 	return {
